@@ -20,23 +20,21 @@ From action chunks to continuous execution: engineering notes on RTC, scheduling
 ## Execution architecture
 
 ```mermaid
-flowchart TD
-    O["Camera and joint observations"] --> P["π0.5 inference + RTC"]
-    P --> A["Action representation recovery"]
-    A --> T["Time alignment: skip expired actions"]
-    subgraph OPT["Execution-side trajectory optimization"]
-        T --> Q["Joint interpolation and per-joint reversal handling"]
-        Q --> H["Hold until return / normal short transition"]
-        H --> G["Gripper opening deadband"]
-        G --> V["Limit and curve overshoot checks"]
-    end
-    V --> B["Final execution plan"]
-    B --> S["Clock-driven command delivery"]
-    S --> C["SDK / CAN"]
-    C --> R["Piper firmware and motors"]
-    R --> F["Feedback reception and checks"]
-    F --> O
-    B -. "Final plan prefix" .-> P
+flowchart LR
+    O["Observe<br/>Cameras · Joints"] --> P["Generate<br/>π0.5 + RTC"]
+    P --> T["Adapt<br/>Reversal · Deadband"]
+    T --> S["Schedule<br/>Interpolate · Send"]
+    S --> R["Piper<br/>CAN · Servo"]
+    T -. "Final plan prefix" .-> P
+    R -. "State feedback" .-> O
+    classDef input fill:#f3f4f6,stroke:#9ca3af,color:#111827
+    classDef policy fill:#eef2ff,stroke:#818cf8,color:#312e81
+    classDef motion fill:#ecfdf5,stroke:#34d399,color:#064e3b
+    classDef robot fill:#fff7ed,stroke:#fb923c,color:#7c2d12
+    class O input
+    class P policy
+    class T,S motion
+    class R robot
 ```
 
 Unnormalization may already happen inside the policy server. These are logical stages, not a requirement to implement every stage on the client. Decouple observation, inference, sending, and logging so expensive work does not block command delivery.
@@ -171,4 +169,3 @@ Issues with reproduction conditions, configuration, expected versus actual behav
 - [Piper SDK](https://github.com/agilexrobotics/piper_sdk): check protocols and interfaces against the version in use.
 - [SciPy Savitzky–Golay filter](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.savgol_filter.html): filtering semantics and boundary handling.
 
-The documentation structure draws on these projects. They have not validated or endorsed this deployment approach.

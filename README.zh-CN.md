@@ -20,23 +20,21 @@
 ## 执行架构
 
 ```mermaid
-flowchart TD
-    O["相机与关节观测"] --> P["π0.5 推理 + RTC"]
-    P --> A["动作语义还原"]
-    A --> T["时间对齐：跳过过期动作"]
-    subgraph OPT["执行侧轨迹优化"]
-        T --> Q["关节插值与单关节防折返"]
-        Q --> H["返回前保持 / 普通短时过渡"]
-        H --> G["夹爪开度死区"]
-        G --> V["限位与曲线过冲检查"]
-    end
-    V --> B["最终执行计划"]
-    B --> S["固定时钟发送"]
-    S --> C["SDK / CAN"]
-    C --> R["Piper 固件与电机"]
-    R --> F["反馈接收与状态检查"]
-    F --> O
-    B -. "最终计划前缀" .-> P
+flowchart LR
+    O["观测<br/>相机 · 关节"] --> P["策略生成<br/>π0.5 + RTC"]
+    P --> T["轨迹优化<br/>防折返 · 夹爪死区"]
+    T --> S["执行调度<br/>插值 · 定时发送"]
+    S --> R["Piper<br/>CAN · 固件伺服"]
+    T -. "最终计划前缀" .-> P
+    R -. "状态反馈" .-> O
+    classDef input fill:#f3f4f6,stroke:#9ca3af,color:#111827
+    classDef policy fill:#eef2ff,stroke:#818cf8,color:#312e81
+    classDef motion fill:#ecfdf5,stroke:#34d399,color:#064e3b
+    classDef robot fill:#fff7ed,stroke:#fb923c,color:#7c2d12
+    class O input
+    class P policy
+    class T,S motion
+    class R robot
 ```
 
 反归一化可能已在策略服务内部完成；图中表示逻辑阶段，不要求全部放在客户端。观测、推理、发送和日志应解耦，耗时操作不要阻塞发送循环。
@@ -171,4 +169,3 @@ flowchart TD
 - [Piper SDK](https://github.com/agilexrobotics/piper_sdk)：按实际版本核对协议和接口。
 - [SciPy Savitzky–Golay filter](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.savgol_filter.html)：SG 滤波定义与边界处理。
 
-文档组织参考上述成熟项目；本文的部署经验不是这些项目对本方案的验证或背书。
