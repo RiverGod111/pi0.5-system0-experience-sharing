@@ -4,7 +4,7 @@
 
 From action chunks to continuous execution: engineering notes on RTC, scheduling, trajectory transitions, CAN feedback, and fault handling.
 
-> This is a documentation repository, not a runnable controller or model release. **System 0** here means real-time action generation and execution adaptation, not a standardized architectural definition. Piper firmware handles the motor servo loops.
+> This repository shares System 0 real-time execution practices for deploying π0.5 on Piper, covering action conversion, RTC chunk transitions, reversal handling, interpolation and scheduling, feedback monitoring, and fault handling.
 
 ## Contents
 
