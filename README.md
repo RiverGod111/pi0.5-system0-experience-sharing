@@ -22,7 +22,8 @@ From action chunks to continuous execution: engineering notes on RTC, scheduling
 ```mermaid
 flowchart LR
     O["Observe<br/>Cameras · Joints"] --> P["Generate<br/>π0.5 + RTC"]
-    P --> T["Adapt<br/>Reversal · Deadband"]
+    P --> A["Convert<br/>Unnormalize · Decode"]
+    A --> T["Adapt<br/>Reversal · Deadband"]
     T --> S["Schedule<br/>Interpolate · Send"]
     S --> R["Piper<br/>CAN · Servo"]
     T -. "Final plan prefix" .-> P
