@@ -27,14 +27,6 @@ flowchart LR
     S --> R["Piper<br/>CAN · 固件伺服"]
     T -. "最终计划前缀" .-> P
     R -. "状态反馈" .-> O
-    classDef input fill:#f3f4f6,stroke:#9ca3af,color:#111827
-    classDef policy fill:#eef2ff,stroke:#818cf8,color:#312e81
-    classDef motion fill:#ecfdf5,stroke:#34d399,color:#064e3b
-    classDef robot fill:#fff7ed,stroke:#fb923c,color:#7c2d12
-    class O input
-    class P policy
-    class T,S motion
-    class R robot
 ```
 
 反归一化可能已在策略服务内部完成；图中表示逻辑阶段，不要求全部放在客户端。观测、推理、发送和日志应解耦，耗时操作不要阻塞发送循环。
