@@ -1,72 +1,165 @@
-# System 0：Piper 机械臂真机经验分享
+# π0.5 × System 0: Piper Real-World Deployment Notes
 
-以 π0.5 + Piper 为例，整理实时动作生成、执行适配与反馈保护经验。本文将这些工作称为 System 0；底层电机伺服由 Piper 固件完成。
+**English** | [简体中文](README.zh-CN.md)
 
-## 1. 动作转换
+From action chunks to continuous execution: engineering notes on RTC, scheduling, trajectory transitions, CAN feedback, and fault handling.
 
-- 核对动作空间、关节顺序、单位、夹爪标定及归一化统计量，避免重复反归一化。
-- 区分逐步增量与相对观测偏移：前者累加，后者逐点加同一个观测状态。
-- 连续位置夹爪保留开度信息，不直接二值化。
+> This is a documentation repository, not a runnable controller or model release. **System 0** here means real-time action generation and execution adaptation, not a standardized architectural definition. Piper firmware handles the motor servo loops.
 
-## 2. 时序与发送
+## Contents
 
-- 分清模型动作频率、推理请求频率、目标发送频率：30Hz 动作不等于每秒推理 30 次。
-- 执行 A 时异步推理 B；B 返回后按观测时间跳过过期动作，插值后换算模型步与发送步。
-- 独立发送循环按单调时钟的绝对时刻调度，避免处理耗时累积；迟到后不密集补发旧目标。
-- 为推理延迟预留余量，动作缓冲耗尽时停止。
-- **发送目标不等于到达目标。** 稳定节拍减少调度误差，不能消除机械响应滞后。
+- [Execution architecture](#execution-architecture)
+- [Three different frequencies](#three-different-frequencies)
+- [Actions and time alignment](#actions-and-time-alignment)
+- [A practical jitter workflow](#a-practical-jitter-workflow)
+- [Latency and feedback diagnostics](#latency-and-feedback-diagnostics)
+- [Fault handling](#fault-handling)
+- [Validation and adaptation](#validation-and-adaptation)
+- [References](#references)
 
-## 3. 关键指标
+## Execution architecture
 
-| 指标 | 用途 |
-|---|---|
-| 图像年龄、多相机时间差 | 判断观测是否过期或不同步 |
-| 观测准备、传输、推理、接入耗时及 P95 | 定位端到端瓶颈，设置推理余量 |
-| 发送间隔、迟到量、发送调用耗时 | 定位停顿与集中补发 |
-| 反馈年龄、关节组时间差 | 排查旧反馈及姿态拼接错误 |
-| 切块位置差、指令变化、跟踪误差 | 区分生成抖动与执行抖动 |
-| 成功率、完成时间、异常次数 | 判断优化是否改善任务表现 |
+```mermaid
+flowchart LR
+    O["Camera and joint observations"] --> P["π0.5 inference + RTC"]
+    P --> A["Action representation recovery"]
+    A --> Q["Time alignment and trajectory processing"]
+    Q --> S["Scheduled sending + interpolation"]
+    S --> C["SDK / CAN"]
+    C --> R["Piper firmware and motors"]
+    R --> F["Feedback reception and checks"]
+    F --> O
+    Q -. "Final plan prefix" .-> P
+```
 
-保存原始动作、处理后计划、发送指令、反馈及时间戳；按时间对齐指令与反馈。
+Unnormalization may already happen inside the policy server. These are logical stages, not a requirement to implement every stage on the client. Decouple observation, inference, sending, and logging so expensive work does not block command delivery.
 
-## 4. 延迟与通信
+## Three different frequencies
 
-- 相机常驻，预览与推理取图分离，关闭不需要的显示处理及辅助计算。
-- CAN 超时时记录适配器和主机接收时间戳，校准时钟关系后区分传输延迟与读取积压。
-- 相机与 CAN 即使分线程，也可能争用 USB、CPU 和锁；先定位长尾，再调整频率或超时。
-- 提高发送频率会增加通信负载，不等于提高实际跟踪能力。
+These are examples from recorded project configurations, not universal recommendations for Piper.
 
-## 5. 防抖处理
-
-| 问题 | 方法 | 注意事项 |
+| Frequency | Project example | Meaning |
 |---|---|---|
-| 新旧块不一致 | RTC、时间对齐、短时过渡 | RTC 不保证块内平滑；引导越强不一定越好 |
-| 离散目标跳变 | 插值后提高发送频率 | 线性插值细化位置台阶，不保证速度、加速度连续 |
-| 块内小幅振荡 | 评估局部滤波 | 可能引入滞后、改变端点或抹掉必要动作 |
-| 夹爪反复微调 | 相对最后接受开度设置死区 | 累计变化达到阈值就更新，保留明确开合 |
-| 目标平稳、实际回摆 | 检查跟踪滞后、负载与控制器响应 | 不能直接归因于模型 |
+| Model action rate | 30 Hz, 50 steps per chunk | Physical time grid represented by model outputs |
+| Inference request rate | Asynchronous, nominally about 1.5 Hz | Request after roughly 20 model steps; actual timing depends on readiness and scheduling |
+| Target send rate | Configured at 60 Hz | Interpolated targets sent to the controller; measured throughput may be lower |
+| Internal motor servo rate | Not verified | Firmware control loop, distinct from CAN command delivery |
 
-后处理检查限位和曲线过冲；下一次 RTC 使用最终执行计划作为前缀。
+**Sending a target does not mean the robot has reached it.** Faster inference improves feedback responsiveness but does not eliminate controller lag.
 
-### 单关节防折返
+## Actions and time alignment
 
-1. A、B 趋势同向，但 B 起点落后于 A 最后发送目标：标记疑似折返。
-2. B 后续能追上该目标：该关节保持到返回点，其他关节沿原时间轴执行，不单独跳步。
-3. B 没有返回点：走普通接入过渡，不强行等待。
-4. 新块到达后重新判断，不继续等待旧块。
+### Action contract
 
-该方法可能引入停顿和重新起步；共同时间轴不代表实际同时到位，也不能保证任务路径不受影响。
+The adapted output in this project is six absolute joint angles in radians and one gripper opening in meters. Recheck the following whenever changing checkpoints:
 
-## 6. 异常保护
+- Action space, dimensions, joint order, units, and gripper direction and calibration.
+- Whether normalization statistics match training and whether the server already unnormalizes actions.
+- Incremental deltas must accumulate; offsets relative to the current observation must each use the same observation state.
+- EEF actions additionally require frame, rotation, and kinematic conversions; they cannot be passed directly to a joint interface.
 
-- **启动前：** 核对模型、设备、控制模式、使能、故障、限位和初始姿态。
-- **执行中：** 检查非有限动作、位置越界、反馈和图像过期、异常跟踪偏差、响应序号与动作余量。
-- **越界：** 仅对已评估的小幅越界裁剪，大幅越界拒绝；阈值按硬件和任务配置。
-- **停止：** 本项目先尝试位置保持并确认新鲜反馈，失败后尝试电子停止；不自动失能，电子停止不能直接等同于阻尼。
-- **恢复：** 重新检查状态，不自动续跑旧轨迹。断电或通信失效时，软件停止无法保证支撑机械臂。
+### Asynchronous chunk replacement
 
-## 7. 验证
+1. Continue executing A while acquiring observations and inferring B.
+2. When B arrives, measure elapsed trajectory time relative to its observation.
+3. Skip expired actions, process the transition, and install the remaining plan.
+4. Use the final processed plan as the next RTC prefix so guidance matches execution.
 
-- 每次只改一个主要变量，记录模型与控制配置，保留回退版本。
-- 先离线回放，再受控真机验证，同时比较平滑性与成功率。
-- 离线回放不能替代闭环测试：动作改变会改变后续观测和预测。
+Keep model steps, interpolated send steps, and physical time distinct. RTC's delay estimate constrains generation; the actual entry index still needs updating at arrival. Stop on expired results or exhausted buffers rather than waiting indefinitely.
+
+### Stable command delivery
+
+- Schedule an independent sender against a monotonic clock at absolute deadlines: `t0 + n / f_send`.
+- Avoid sleeping a fixed duration after each iteration: processing time then accumulates into the period.
+- On lateness, select targets for the current time instead of bursting stale commands; stop on excessive lateness.
+- A normal Windows thread is not hard real-time. Measure actual intervals rather than trusting the configured rate.
+
+## A practical jitter workflow
+
+Inspect raw predictions, processed plans, sent targets, and feedback together before choosing where to intervene.
+
+| Symptom | Check first | Intervention |
+|---|---|---|
+| Jump at a chunk boundary | Entry index, prefix transforms, target mismatch | RTC, time alignment, short transition |
+| Reversals within a chunk | Whether raw predictions already oscillate | Evaluate local filtering without removing necessary turns |
+| Smooth targets but physical oscillation | Tracking lag, load, controller response | Align commands and feedback; inspect execution |
+| Pause followed by a sudden catch-up | Late scheduling, communication backlog, inference budget | Stable cadence and blocking diagnostics |
+| Small repeated gripper changes | Opening noise versus fine manipulation needs | Small deadband while preserving clear opening and closing |
+
+### RTC and interpolation solve different problems
+
+**RTC** encourages consistency between chunks during generation; it is not a whole-trajectory filter. Stronger guidance can increase deviations, so tuning its coefficient alone is insufficient. With observation, prefix, and noise fixed, inspect prefix error after each denoising step and behavior near the entry point.
+
+**Linear interpolation** splits larger position steps into smaller target updates, reducing discontinuities introduced by sparse delivery. It does not remove reversals or guarantee continuous velocity or acceleration. Check CAN load and feedback latency before increasing the send rate.
+
+### Per-joint reversal handling
+
+This is a heuristic for boundary backtracking, not a general trajectory planner:
+
+1. Compare recent A motion with B motion near entry, ignoring near-zero changes.
+2. If trends agree but B starts behind A's last sent target, mark a suspected reversal.
+3. If B later reaches that target, hold that joint until the return point. Other joints follow the original timeline; do not independently skip their time steps.
+4. Without a return point, use the normal transition. Recompute the decision when a new chunk arrives.
+
+The reference is the **last sent target**, not measured position. Holding can introduce pauses and restarts and can change the end-effector path. A shared timeline does not guarantee simultaneous physical arrival. Short transitions also require overshoot checks.
+
+### Filtering tradeoffs
+
+- SG filtering was evaluated and later removed: smaller local variations do not guarantee better boundary consistency or task performance.
+- Apply a gripper deadband relative to the last accepted opening: hold below the threshold and update when accumulated change reaches it.
+- Filter before the final boundary transition, check limits afterward, and update the plan used by RTC.
+- A smoother curve is not automatically a more successful policy.
+
+## Latency and feedback diagnostics
+
+| Measurement | Purpose |
+|---|---|
+| Image age and inter-camera skew | Detect stale or misaligned observations |
+| Observation preparation, transport, inference, entry latency, and P95 | Locate bottlenecks and latency tails |
+| Send intervals, lateness, and send-call duration | Separate scheduling delays from driver waits |
+| Feedback age and inter-joint-group skew | Detect stale data and inconsistent assembled poses |
+| Boundary mismatch, tracking error, and target direction changes | Separate generation from execution issues |
+| Success rate, completion time, and fault count | Evaluate practical benefit |
+
+Useful interventions:
+
+- Keep cameras running between trials and separate browser preview from policy image acquisition.
+- Record both adapter and host receive timestamps on CAN timeouts. Establish their clock relationship before analyzing transport delays and read backlog.
+- CAN transmission and reception share bus capacity. USB, drivers, CPU scheduling, and locks can also cause delays; separate threads do not eliminate contention.
+- Higher sending rates, looser timeouts, and faster inference are not universal fixes.
+- `Δq_cmd / Δt` is reference command velocity, not measured joint velocity. Estimate actual motion from time-aligned feedback.
+
+## Fault handling
+
+| Stage | Checks or action |
+|---|---|
+| Startup | Model and device identity, mode, enable state, faults, limits, initial pose |
+| Execution | Non-finite actions, position violations, stale observations or feedback, joint-group skew, abnormal tracking error |
+| Scheduling | Response sequence, result expiry, remaining action budget, excessive sender lateness |
+| Stop | Attempt position hold and confirm with fresh feedback; otherwise attempt electronic stop |
+| Recovery | Recheck state; do not automatically resume the old trajectory |
+
+Clamp only small, evaluated limit violations; reject large ones. Thresholds depend on hardware, load, and task.
+
+**Do not use motor disable as the default stop.** Electronic stop must not be assumed to mean damping. Software cannot guarantee support during power or communication loss. This project does not provide complete, validated workspace or self-collision protection.
+
+## Validation and adaptation
+
+1. Verify the action contract and controller interface before short, low-risk trials.
+2. Save raw actions, final plans, sent commands, feedback, and timestamps.
+3. Change one major variable at a time and retain configuration records and rollback versions.
+4. Start with offline replay, then controlled closed-loop tests. Compare smoothness, path deviation, and task success together.
+
+Offline replay cannot establish closed-loop benefit: different actions lead to different future observations and predictions. These notes do not provide cross-hardware guarantees or controlled benchmark results.
+
+Issues with reproduction conditions, configuration, expected versus actual behavior, and sanitized logs are welcome. Do not upload passwords, tokens, or private network details.
+
+## References
+
+- [OpenPI](https://github.com/Physical-Intelligence/openpi): policy inference, action transforms, and deployment interfaces.
+- [LeRobot](https://github.com/huggingface/lerobot): robot datasets, policies, and hardware integration.
+- [SERL](https://github.com/rail-berkeley/serl): real-world system organization and experimental workflows.
+- [Piper SDK](https://github.com/agilexrobotics/piper_sdk): check protocols and interfaces against the version in use.
+- [SciPy Savitzky–Golay filter](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.savgol_filter.html): filtering semantics and boundary handling.
+
+The documentation structure draws on these projects. They have not validated or endorsed this deployment approach.
