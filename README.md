@@ -20,19 +20,28 @@ From action chunks to continuous execution: engineering notes on RTC, scheduling
 ## Execution architecture
 
 ```mermaid
-flowchart LR
+flowchart TD
     O["Camera and joint observations"] --> P["π0.5 inference + RTC"]
     P --> A["Action representation recovery"]
-    A --> Q["Time alignment and trajectory processing"]
-    Q --> S["Scheduled sending + interpolation"]
+    A --> T["Time alignment: skip expired actions"]
+    subgraph OPT["Execution-side trajectory optimization"]
+        T --> Q["Joint interpolation and per-joint reversal handling"]
+        Q --> H["Hold until return / normal short transition"]
+        H --> G["Gripper opening deadband"]
+        G --> V["Limit and curve overshoot checks"]
+    end
+    V --> B["Final execution plan"]
+    B --> S["Clock-driven command delivery"]
     S --> C["SDK / CAN"]
     C --> R["Piper firmware and motors"]
     R --> F["Feedback reception and checks"]
     F --> O
-    Q -. "Final plan prefix" .-> P
+    B -. "Final plan prefix" .-> P
 ```
 
 Unnormalization may already happen inside the policy server. These are logical stages, not a requirement to implement every stage on the client. Decouple observation, inference, sending, and logging so expensive work does not block command delivery.
+
+Execution-side optimization goes beyond interpolation. **Per-joint reversal handling** detects backtracking at same-direction chunk transitions and holds until a return point when one exists; joints that do not meet the conditions use the normal short transition. A **gripper deadband** suppresses small opening changes. The final plan drives both command delivery and subsequent RTC prefixes. SG filtering was removed and is not part of the current pipeline.
 
 ## Three different frequencies
 
